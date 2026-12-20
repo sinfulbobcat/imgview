@@ -6,7 +6,8 @@ A small, fast GTK4 image viewer with a folder gallery. Follows your GTK theme.
 
 - Opens images from the file manager, the command line, the Open dialog or drag and drop
 - Next and previous through the images in the same folder
-- Gallery of every folder you add in settings, grouped by folder and sorted naturally (img2 before img10)
+- Gallery of every folder you add in settings, with a header per folder
+- Sort by name, date modified or size, ascending or descending, with grouping by folder on or off (saved between runs)
 - Thumbnails decode on background threads, newest request first, with a bounded memory cache
 - Full-size images decode off the main thread
 
@@ -16,8 +17,11 @@ A small, fast GTK4 image viewer with a folder gallery. Follows your GTK theme.
 | --- | --- |
 | Ctrl+O | Open image |
 | Ctrl+G | Switch between gallery and viewer |
+| Click a tile | Open it in the viewer |
 | Left / Right, Page Up / Page Down, Space | Previous / next image |
 | Ctrl+1 or double-click | Toggle fit and actual size |
+| + / - or Ctrl+wheel or pinch | Zoom in and out |
+| Ctrl+0 | Fit to window |
 | Ctrl+, | Settings (gallery folders) |
 | Ctrl+R / F5 | Reload gallery or current image |
 | Ctrl+W | Close window |
@@ -39,7 +43,7 @@ Fedora: `sudo dnf install gtk4-devel gcc pkgconf-pkg-config librsvg2 webp-pixbuf
     imgview                 # gallery
     imgview photo.jpg ...   # one window per file
 
-Gallery folders are stored in `~/.config/imgview/folders.txt`.
+Gallery folders are stored in `~/.config/imgview/folders.txt` and the sort choice in `prefs.txt` next to it.
 
 ## Licence
 
