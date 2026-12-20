@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Image viewer
+Comment=View images and browse folders as a gallery
+Exec=imgview %F
+Icon=dev.local.ImgView
+Terminal=false
+StartupNotify=true
+Categories=Graphics;Viewer;GTK;
+MimeType=image/jpeg;image/png;image/gif;image/webp;image/bmp;image/tiff;image/svg+xml;image/avif;image/x-icon;
