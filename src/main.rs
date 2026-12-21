@@ -76,6 +76,7 @@ struct Inner {
     stack: gtk::Stack,
     gallery_stack: gtk::Stack,
     scroller: gtk::ScrolledWindow,
+    frame: gtk::ScrolledWindow,
     picture: gtk::Picture,
     list: gtk::ListView,
     grid_scroller: gtk::ScrolledWindow,
@@ -470,10 +471,16 @@ impl Ui {
 
         // Viewer page.
         let picture = gtk::Picture::new();
+        let frame = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .child(&picture)
+            .build();
+        frame.set_can_target(false);
         let scroller = gtk::ScrolledWindow::builder()
             .hexpand(true)
             .vexpand(true)
-            .child(&picture)
+            .child(&frame)
             .build();
 
         // Gallery page: a virtualised list whose rows are folder headers or
@@ -546,6 +553,7 @@ impl Ui {
             stack,
             gallery_stack,
             scroller,
+            frame,
             picture,
             list,
             grid_scroller,
@@ -1085,12 +1093,15 @@ impl Ui {
         let (iw, ih) = self.image_size();
         match zoom {
             Some(z) if iw > 0.0 && ih > 0.0 => {
-                // Explicit size plus Fill: the scroller pans what overflows.
+                // Pin exact size on the inner frame so Picture's natural size
+                // can't override it, and use Contain so aspect ratio never distorts.
                 self.picture.set_can_shrink(true);
-                self.picture.set_content_fit(gtk::ContentFit::Fill);
-                self.picture.set_halign(gtk::Align::Center);
-                self.picture.set_valign(gtk::Align::Center);
-                self.picture.set_size_request(
+                self.picture.set_content_fit(gtk::ContentFit::Contain);
+                self.frame.set_hexpand(false);
+                self.frame.set_vexpand(false);
+                self.frame.set_halign(gtk::Align::Center);
+                self.frame.set_valign(gtk::Align::Center);
+                self.frame.set_size_request(
                     ((iw * z).round() as i32).max(1),
                     ((ih * z).round() as i32).max(1),
                 );
@@ -1105,11 +1116,13 @@ impl Ui {
             }
             _ => {
                 // ScaleDown: never enlarge small images.
-                self.picture.set_size_request(-1, -1);
+                self.frame.set_size_request(-1, -1);
+                self.frame.set_hexpand(true);
+                self.frame.set_vexpand(true);
+                self.frame.set_halign(gtk::Align::Fill);
+                self.frame.set_valign(gtk::Align::Fill);
                 self.picture.set_can_shrink(true);
                 self.picture.set_content_fit(gtk::ContentFit::ScaleDown);
-                self.picture.set_halign(gtk::Align::Fill);
-                self.picture.set_valign(gtk::Align::Fill);
                 self.scroller
                     .set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
                 self.scroller.set_cursor_from_name(None);
