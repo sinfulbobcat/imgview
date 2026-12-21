@@ -2,6 +2,7 @@
 
 A small, fast GTK4 image viewer with a folder gallery. Follows your GTK theme.
 
+![icon](data/dev.local.ImgView.svg)
 ## Features
 
 - Opens images from the file manager, the command line, the Open dialog or drag and drop
