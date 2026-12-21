@@ -64,6 +64,8 @@ struct State {
     gallery: bool,
     /// None fits the window; Some(f) is a scale where 1.0 is actual size.
     zoom: Option<f64>,
+    /// Target scroll position to apply once ScrolledWindow updates its bounds.
+    pending_scroll: Option<(f64, f64)>,
     gallery_loaded: bool,
     load_gen: u64,
     scan_gen: u64,
@@ -584,6 +586,14 @@ impl Ui {
         self.win.add_action(&a);
     }
 
+    fn apply_pending_scroll(&self) {
+        let target = self.state.borrow_mut().pending_scroll.take();
+        if let Some((nx, ny)) = target {
+            self.scroller.hadjustment().set_value(nx);
+            self.scroller.vadjustment().set_value(ny);
+        }
+    }
+
     fn wire(&self) {
         self.action("open", |u| u.choose_file());
         self.action("settings", |u| u.open_settings());
@@ -660,19 +670,38 @@ impl Ui {
             glib::ControlFlow::Continue
         });
 
-        // Track the pointer so Ctrl+wheel can zoom towards it.
-        let pointer = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
+        // Apply pending scroll as soon as ScrolledWindow updates its layout bounds.
+        let weak = Rc::downgrade(&self.0);
+        self.scroller.hadjustment().connect_changed(move |_| {
+            if let Some(i) = weak.upgrade() {
+                Ui(i).apply_pending_scroll();
+            }
+        });
+        let weak = Rc::downgrade(&self.0);
+        self.scroller.vadjustment().connect_changed(move |_| {
+            if let Some(i) = weak.upgrade() {
+                Ui(i).apply_pending_scroll();
+            }
+        });
+
+        // Track the pointer accurately; None when outside the viewport so we fall back to center.
+        let pointer = Rc::new(Cell::new(None::<(f64, f64)>));
         let motion = gtk::EventControllerMotion::new();
         let pt = pointer.clone();
-        motion.connect_motion(move |_, x, y| pt.set((x, y)));
+        motion.connect_enter(move |_, x, y| pt.set(Some((x, y))));
+        let pt = pointer.clone();
+        motion.connect_motion(move |_, x, y| pt.set(Some((x, y))));
+        let pt = pointer.clone();
+        motion.connect_leave(move |_| pt.set(None));
         self.scroller.add_controller(motion);
 
-        // Wheel: Ctrl zooms towards the pointer. While zoomed in, the plain
-        // wheel pans (Shift swaps the axis). Capture phase so the scrolled
-        // window does not swallow the event first.
+        // Wheel: Ctrl zooms towards the pointer. Plain wheel pans while zoomed in
+        // (Shift swaps the axis). Capture phase so the scrolled window does not
+        // swallow the event first.
         let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
         wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(&self.0);
+        let pt = pointer.clone();
         wheel.connect_scroll(move |c, dx, dy| {
             let Some(i) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
@@ -680,9 +709,14 @@ impl Ui {
             let ui = Ui(i);
             let mods = c.current_event_state();
             if mods.contains(gdk::ModifierType::CONTROL_MASK) {
-                // One notch is one step; touchpads scroll in small fractions.
-                let factor = ZOOM_STEP.powf(-dy.clamp(-1.0, 1.0));
-                ui.zoom_by_at(factor, Some(pointer.get()));
+                // Touchpads report pixel deltas (Surface); mouse wheels report notches (Wheel).
+                let steps = match c.unit() {
+                    gdk::ScrollUnit::Surface => (-dy / 120.0).clamp(-1.5, 1.5),
+                    _ => (-dy).clamp(-2.0, 2.0),
+                };
+                if steps.abs() > 1e-4 {
+                    ui.zoom_by_at(ZOOM_STEP.powf(steps), pt.get());
+                }
                 return glib::Propagation::Stop;
             }
             let panning = {
@@ -692,14 +726,19 @@ impl Ui {
             if !panning {
                 return glib::Propagation::Proceed;
             }
+            ui.state.borrow_mut().pending_scroll = None;
             let (dx, dy) = if mods.contains(gdk::ModifierType::SHIFT_MASK) {
                 (dy, dx)
             } else {
                 (dx, dy)
             };
             let (h, v) = (ui.scroller.hadjustment(), ui.scroller.vadjustment());
-            h.set_value(h.value() + dx * h.page_size().powf(2.0 / 3.0));
-            v.set_value(v.value() + dy * v.page_size().powf(2.0 / 3.0));
+            let mult = match c.unit() {
+                gdk::ScrollUnit::Surface => 1.0,
+                _ => h.page_size().powf(2.0 / 3.0),
+            };
+            h.set_value(h.value() + dx * mult);
+            v.set_value(v.value() + dy * mult);
             glib::Propagation::Stop
         });
         self.scroller.add_controller(wheel);
@@ -710,10 +749,14 @@ impl Ui {
         let (weak, st) = (Rc::downgrade(&self.0), start.clone());
         drag.connect_drag_begin(move |_, _, _| {
             if let Some(i) = weak.upgrade() {
+                i.state.borrow_mut().pending_scroll = None;
                 st.set((
                     i.scroller.hadjustment().value(),
                     i.scroller.vadjustment().value(),
                 ));
+                if i.state.borrow().zoom.is_some() {
+                    i.scroller.set_cursor_from_name(Some("grabbing"));
+                }
             }
         });
         let weak = Rc::downgrade(&self.0);
@@ -726,9 +769,17 @@ impl Ui {
                 }
             }
         });
+        let weak = Rc::downgrade(&self.0);
+        drag.connect_drag_end(move |_, _, _| {
+            if let Some(i) = weak.upgrade() {
+                if i.state.borrow().zoom.is_some() {
+                    i.scroller.set_cursor_from_name(Some("grab"));
+                }
+            }
+        });
         self.scroller.add_controller(drag);
 
-        // Pinch on touchpads and touchscreens.
+        // Pinch on touchpads and touchscreens, anchored to the pinch center.
         let pinch = gtk::GestureZoom::new();
         let base = Rc::new(Cell::new(1.0_f64));
         let (weak, b) = (Rc::downgrade(&self.0), base.clone());
@@ -738,20 +789,22 @@ impl Ui {
             }
         });
         let weak = Rc::downgrade(&self.0);
-        pinch.connect_scale_changed(move |_, scale| {
+        let pt = pointer.clone();
+        pinch.connect_scale_changed(move |g, scale| {
             if let Some(i) = weak.upgrade() {
-                Ui(i).set_zoom(base.get() * scale);
+                let anchor = g.bounding_box_center().or_else(|| pt.get());
+                Ui(i).set_zoom_at(base.get() * scale, anchor);
             }
         });
         self.scroller.add_controller(pinch);
 
-        // Double-click in the viewer toggles fit and actual size.
+        // Double-click in the viewer toggles fit and actual size at the click position.
         let click = gtk::GestureClick::new();
         let weak = Rc::downgrade(&self.0);
-        click.connect_pressed(move |_, n, _, _| {
+        click.connect_pressed(move |_, n, x, y| {
             if n == 2 {
                 if let Some(i) = weak.upgrade() {
-                    Ui(i).toggle_zoom();
+                    Ui(i).toggle_zoom_at(Some((x, y)));
                 }
             }
         });
@@ -899,6 +952,11 @@ impl Ui {
             }
             match res {
                 Ok(Some(d)) => {
+                    {
+                        let mut s = ui.state.borrow_mut();
+                        s.zoom = None;
+                        s.pending_scroll = None;
+                    }
                     ui.picture.set_paintable(Some(&d.into_texture()));
                     ui.apply_zoom();
                 }
@@ -946,20 +1004,24 @@ impl Ui {
 
     /// Ctrl+1: fit to window <-> actual size.
     fn toggle_zoom(&self) {
-        {
-            let mut s = self.state.borrow_mut();
-            s.zoom = if s.zoom.is_some() { None } else { Some(1.0) };
+        self.toggle_zoom_at(None);
+    }
+
+    fn toggle_zoom_at(&self, anchor: Option<(f64, f64)>) {
+        if self.state.borrow().zoom.is_some() {
+            self.zoom_fit();
+        } else {
+            self.set_zoom_at(1.0, anchor);
         }
-        self.apply_zoom();
     }
 
     fn zoom_fit(&self) {
-        self.state.borrow_mut().zoom = None;
+        {
+            let mut s = self.state.borrow_mut();
+            s.zoom = None;
+            s.pending_scroll = None;
+        }
         self.apply_zoom();
-    }
-
-    fn set_zoom(&self, z: f64) {
-        self.set_zoom_at(z, None);
     }
 
     fn zoom_by(&self, factor: f64) {
@@ -984,49 +1046,38 @@ impl Ui {
             self.apply_zoom();
             return;
         }
+
         let hadj = self.scroller.hadjustment();
         let vadj = self.scroller.vadjustment();
-        let pw = if hadj.page_size() > 0.0 {
-            hadj.page_size()
-        } else {
-            self.scroller.width() as f64
-        };
-        let ph = if vadj.page_size() > 0.0 {
-            vadj.page_size()
-        } else {
-            self.scroller.height() as f64
-        };
+        let pw = self.scroller.width() as f64;
+        let ph = self.scroller.height() as f64;
         let (ax, ay) = anchor.unwrap_or((pw / 2.0, ph / 2.0));
 
-        // Where the anchor sits inside the image, as a 0..1 fraction. An
-        // image smaller than the viewport is centred, hence the offset.
+        // Image coordinate under the anchor (unclamped so margins don't jump).
         let s0 = self.current_scale();
         let (iw0, ih0) = (iw * s0, ih * s0);
-        let frac = |val: f64, a: f64, content: f64, len: f64| {
-            ((val + a - (content - len) / 2.0) / len).clamp(0.0, 1.0)
-        };
-        let fx = frac(hadj.value(), ax, iw0.max(pw), iw0);
-        let fy = frac(vadj.value(), ay, ih0.max(ph), ih0);
-
-        self.state.borrow_mut().zoom = Some(z);
-        self.apply_zoom();
+        let (cw0, ch0) = (iw0.max(pw), ih0.max(ph));
+        let fx = (hadj.value() + ax - (cw0 - iw0) / 2.0) / iw0;
+        let fy = (vadj.value() + ay - (ch0 - ih0) / 2.0) / ih0;
 
         let (iw1, ih1) = (iw * z, ih * z);
-        let (cw, ch) = (iw1.max(pw), ih1.max(ph));
-        let place = |content: f64, len: f64, f: f64, a: f64, page: f64| {
-            (f * len + (content - len) / 2.0 - a).clamp(0.0, (content - page).max(0.0))
-        };
-        let nx = place(cw, iw1, fx, ax, pw);
-        let ny = place(ch, ih1, fy, ay, ph);
-        hadj.set_upper(cw);
-        vadj.set_upper(ch);
+        let (cw1, ch1) = (iw1.max(pw), ih1.max(ph));
+        let nx = (fx * iw1 + (cw1 - iw1) / 2.0 - ax).clamp(0.0, (cw1 - pw).max(0.0));
+        let ny = (fy * ih1 + (ch1 - ih1) / 2.0 - ay).clamp(0.0, (ch1 - ph).max(0.0));
+
+        {
+            let mut s = self.state.borrow_mut();
+            s.zoom = Some(z);
+            s.pending_scroll = Some((nx, ny));
+        }
+        self.apply_zoom();
+
+        // Apply immediately if bounds are already large enough; connect_changed
+        // will re-apply once GTK finishes the new size allocation.
+        hadj.set_upper(cw1);
+        vadj.set_upper(ch1);
         hadj.set_value(nx);
         vadj.set_value(ny);
-        // The real layout lands a moment later and may reset the values.
-        glib::timeout_add_local_once(Duration::from_millis(50), move || {
-            hadj.set_value(nx);
-            vadj.set_value(ny);
-        });
     }
 
     fn apply_zoom(&self) {
